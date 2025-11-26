@@ -4,8 +4,11 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+anyhow = "1"
+chrono = "0.4"
 clap = { version = "4", features = ["derive"] }
+dirs = "5"
 image = "0.25"
+indicatif = "0.17"
 rayon = "1.10"
 walkdir = "2"
-anyhow = "1"
