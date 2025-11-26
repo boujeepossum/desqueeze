@@ -1,0 +1,11 @@
+[package]
+name = "desqueeze"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+image = "0.25"
+rayon = "1.10"
+walkdir = "2"
+anyhow = "1"
