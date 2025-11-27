@@ -9,6 +9,7 @@ chrono = "0.4"
 clap = { version = "4", features = ["derive"] }
 dirs = "5"
 image = "0.25"
+img-parts = "0.4"
 indicatif = "0.17"
 rayon = "1.10"
 walkdir = "2"

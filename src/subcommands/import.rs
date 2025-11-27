@@ -1,11 +1,12 @@
 use anyhow::{Context, Result};
-use image::imageops::FilterType;
-use image::GenericImageView;
-use indicatif::{ProgressBar, ProgressStyle};
+use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
+use rayon::prelude::*;
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 use walkdir::WalkDir;
 
 /// Known photo file extensions
@@ -136,23 +137,46 @@ pub fn run(
         return Ok(());
     }
 
-    // Create progress bar
-    let pb = ProgressBar::new(total);
-    pb.set_style(
+    // Create multi-progress for showing multiple concurrent operations
+    let multi_progress = MultiProgress::new();
+
+    // Main progress bar
+    let main_pb = multi_progress.add(ProgressBar::new(total));
+    main_pb.set_style(
         ProgressStyle::default_bar()
-            .template("{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {pos}/{len} ({eta}) {msg}")
+            .template(
+                "{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {pos}/{len} ({eta})",
+            )
             .unwrap()
             .progress_chars("#>-"),
     );
 
-    let mut imported_count = 0;
-    let mut skipped_count = 0;
+    // Mutex for thread-safe writes to imported.txt
+    let imported_file_mutex = Mutex::new(());
 
-    for entry in photos_to_import {
+    // Mutex for unique path generation (avoid race conditions on dest files)
+    let dest_mutex = Mutex::new(());
+
+    // Atomic counters for results
+    let imported_count = AtomicUsize::new(0);
+    let skipped_count = AtomicUsize::new(0);
+
+    // Style for individual file progress bars
+    let file_style = ProgressStyle::default_spinner()
+        .template("  {spinner:.blue} {msg}")
+        .unwrap();
+
+    // Process photos in parallel
+    photos_to_import.par_iter().for_each(|entry| {
         let path = entry.path();
         let file_name = path.file_name().unwrap();
+        let file_name_str = file_name.to_string_lossy().to_string();
 
-        pb.set_message(format!("{}", file_name.to_string_lossy()));
+        // Create a spinner for this file
+        let file_pb = multi_progress.add(ProgressBar::new_spinner());
+        file_pb.set_style(file_style.clone());
+        file_pb.set_message(file_name_str.to_string());
+        file_pb.enable_steady_tick(std::time::Duration::from_millis(100));
 
         let canonical_path = path
             .canonicalize()
@@ -160,17 +184,19 @@ pub fn run(
             .to_string_lossy()
             .to_string();
 
-        let dest_path = dest_folder.join(file_name);
-
-        // Handle duplicate filenames by appending a number
-        let final_dest = if dest_path.exists() {
-            find_unique_path(&dest_path)
-        } else {
-            dest_path
+        // Determine unique destination path under lock to avoid race conditions
+        let final_dest = {
+            let _lock = dest_mutex.lock().unwrap();
+            let dest_path = dest_folder.join(file_name);
+            if dest_path.exists() {
+                find_unique_path(&dest_path)
+            } else {
+                dest_path
+            }
         };
 
         let result = if let Some(ratio) = desqueeze {
-            desqueeze_and_save(path, &final_dest, ratio)
+            crate::metadata::desqueeze_and_save(path, &final_dest, ratio)
         } else {
             fs::copy(path, &final_dest)
                 .map(|_| ())
@@ -179,79 +205,51 @@ pub fn run(
 
         match result {
             Ok(_) => {
-                // Record this file as imported
-                if let Err(e) = append_to_imported_file(&canonical_path) {
-                    pb.suspend(|| {
-                        eprintln!("  Warning: Failed to record import: {}", e);
-                    });
+                // Record this file as imported (thread-safe)
+                {
+                    let _lock = imported_file_mutex.lock().unwrap();
+                    if let Err(e) = append_to_imported_file(&canonical_path) {
+                        file_pb.set_message(format!("{} - Warning: {}", file_name_str, e));
+                    }
                 }
-                imported_count += 1;
+                imported_count.fetch_add(1, Ordering::Relaxed);
+                file_pb.finish_and_clear();
             }
             Err(e) => {
-                pb.suspend(|| {
-                    eprintln!("  Failed to process {:?}: {}", path, e);
-                });
-                skipped_count += 1;
+                file_pb.set_message(format!("{} - Failed: {}", file_name_str, e));
+                file_pb.finish();
+                skipped_count.fetch_add(1, Ordering::Relaxed);
             }
         }
 
-        pb.inc(1);
-    }
+        main_pb.inc(1);
+    });
 
-    pb.finish_with_message("done");
+    main_pb.finish_with_message("done");
+
+    let final_imported = imported_count.load(Ordering::Relaxed);
+    let final_skipped = skipped_count.load(Ordering::Relaxed);
 
     println!("\nImport complete!");
-    println!("  Imported: {} photos", imported_count);
+    println!("  Imported: {} photos", final_imported);
     if already_imported_count > 0 {
         println!(
             "  Already imported: {} photos (skipped)",
             already_imported_count
         );
     }
-    if skipped_count > 0 {
-        println!("  Failed: {} files", skipped_count);
+    if final_skipped > 0 {
+        println!("  Failed: {} files", final_skipped);
     }
 
     Ok(())
 }
 
-/// Extensions that the image crate can read and write
-const DESQUEEZABLE_EXTENSIONS: &[&str] =
-    &["jpg", "jpeg", "png", "gif", "bmp", "tiff", "tif", "webp"];
-
-fn is_photo_file(path: &std::path::Path) -> bool {
+fn is_photo_file(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
         .map(|ext| PHOTO_EXTENSIONS.contains(&ext.to_lowercase().as_str()))
         .unwrap_or(false)
-}
-
-fn can_desqueeze(path: &Path) -> bool {
-    path.extension()
-        .and_then(|ext| ext.to_str())
-        .map(|ext| DESQUEEZABLE_EXTENSIONS.contains(&ext.to_lowercase().as_str()))
-        .unwrap_or(false)
-}
-
-fn desqueeze_and_save(src: &Path, dest: &Path, ratio: f64) -> Result<()> {
-    // For formats we can't process, just copy
-    if !can_desqueeze(src) {
-        fs::copy(src, dest)?;
-        return Ok(());
-    }
-
-    let img = image::open(src).with_context(|| format!("Failed to open image: {:?}", src))?;
-
-    let (width, height) = img.dimensions();
-    let new_width = (width as f64 * ratio).round() as u32;
-
-    let resized = img.resize_exact(new_width, height, FilterType::Lanczos3);
-
-    resized
-        .save(dest)
-        .with_context(|| format!("Failed to save desqueezed image: {:?}", dest))?;
-
-    Ok(())
 }
 
 fn find_unique_path(path: &Path) -> PathBuf {
